@@ -1,0 +1,72 @@
+name: IndexNow
+on:
+  push:
+    branches: [main]
+    paths: ['**/*.html']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check published pages and notify IndexNow
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+          from urllib.parse import quote
+          from urllib.request import urlopen, Request
+          from urllib.error import HTTPError
+          host = 'johnnyhu925.github.io'
+          root = 'https://' + host + '/'
+          key = '9dc991900fac47589a85b83441ce959f'
+          location = root + key + '.txt'
+          def read(url):
+              try:
+                  with urlopen(url, timeout=10) as r:
+                      return r.read() if r.status == 200 else None
+              except HTTPError as e:
+                  return 404 if e.code == 404 else None
+              except OSError:
+                  return None
+          def clean(b):
+              return b.replace(b'\r\n', b'\n').strip() if isinstance(b, bytes) else b
+          if clean(read(location)) != key.encode():
+              raise SystemExit('IndexNow key file mismatch or unavailable')
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
+              assert isinstance(read(root), bytes), 'Homepage unavailable'
+              print('Key and homepage OK. Test only. No URLs submitted.')
+              quit()
+          files = subprocess.check_output(['git','diff','--no-renames','--name-only','-z',os.environ['BEFORE'],'HEAD','--','*.html']).decode().split('\0')
+          todo = {}
+          for f in filter(None, files):
+              if f.startswith(('.', '_', 'google')) or Path(f).is_symlink():
+                  continue
+              url = root + quote(f.removesuffix('index.html') if Path(f).name == 'index.html' else f)
+              todo[url] = clean(Path(f).read_bytes()) if Path(f).exists() else 404
+          pending = todo.copy()
+          for attempt in range(21):
+              for url in list(pending):
+                  if clean(read(url)) == pending[url]:
+                      del pending[url]
+              if not pending:
+                  break
+              time.sleep(25)
+          ready = sorted(todo.keys() - pending.keys())
+          if ready:
+              body = dict(host=host, key=key, keyLocation=location, urlList=ready)
+              req = Request('https://api.indexnow.org/indexnow', json.dumps(body).encode(), {'Content-Type':'application/json'})
+              with urlopen(req, timeout=30) as r:
+                  print('IndexNow HTTP', r.status, ready)
+                  assert r.status in (200,202)
+          if pending:
+              raise SystemExit('Not submitted, published version differs: ' + str(list(pending)))
+          PY
